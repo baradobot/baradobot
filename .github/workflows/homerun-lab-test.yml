@@ -1,4 +1,4 @@
-name: Homerun Lab smoke test
+name: Homerun Lab market data audit
 on:
   push:
     branches: [homerun-lab-test]
@@ -6,41 +6,126 @@ on:
 permissions:
   contents: read
 jobs:
-  smoke:
+  audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 12
     steps:
-      - name: Fetch pinned upstream and validate configuration
+      - name: Fetch and start upstream read-only research stack
         shell: bash
         run: |
           set -euo pipefail
           git clone --no-checkout https://github.com/braedonsaunders/homerun.git upstream
           cd upstream
           git checkout --detach 6cb8ea5614e7a1b6f4c692a5b17436e888904092
-          git rev-parse HEAD
           python3 - <<'PY'
           import secrets
           from pathlib import Path
           Path('.env').write_text('APP_SECRETS_KEY='+secrets.token_urlsafe(48)+'\nPOSTGRES_PASSWORD='+secrets.token_hex(24)+'\n')
           PY
-          docker compose version
           docker compose config --quiet
-      - name: Verify container startup without trading workers or credentials
-        working-directory: upstream
-        shell: bash
-        run: |
-          set -euo pipefail
           docker compose pull postgres redis migrate backend frontend
           docker compose up -d postgres redis migrate backend frontend
           for i in {1..60}; do
-            if curl -fsS --max-time 3 http://127.0.0.1:8000/health/live && curl -fsS --max-time 3 http://127.0.0.1:3000/ >/dev/null; then
+            if curl -fsS --max-time 3 http://127.0.0.1:8000/health/live >/dev/null && curl -fsS --max-time 3 http://127.0.0.1:3000/ >/dev/null; then
               echo 'BACKEND_AND_FRONTEND_HEALTHY'
               exit 0
             fi
-            sleep 5
+            sleep 3
           done
           exit 1
-      - name: Inspect status and shut down
+      - name: Audit live public books and historical forecast data
+        shell: bash
+        run: |
+          mkdir -p audit
+          python3 - <<'PY' | tee audit/results.log
+          import json, time, urllib.request, urllib.parse, datetime, statistics, math
+          from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor
+          def get(url, params=None):
+              if params: url += '?' + urllib.parse.urlencode(params)
+              req=urllib.request.Request(url,headers={'User-Agent':'HomerunResearchAudit/1.0','Accept':'application/json'})
+              with urllib.request.urlopen(req,timeout=12) as res: return json.load(res)
+          def array(x):
+              return json.loads(x) if isinstance(x,str) else x
+          def emit(name, x):
+              print(name, json.dumps(x,ensure_ascii=True),flush=True)
+          def tryget(url,params=None):
+              try: return get(url,params)
+              except Exception as e:
+                  emit('FETCH_ERROR',{'url':url,'error':str(e)})
+                  return None
+          local='http://127.0.0.1:8000'
+          strategies=tryget(local+'/api/strategy-manager')
+          emit('STRATEGIES', {'count':strategies.get('total'), 'names':[x.get('name') for x in strategies.get('items',[])]} if isinstance(strategies,dict) else {'status':'unavailable'})
+          markets=tryget(local+'/api/markets',{'active':'true','limit':30})
+          emit('HOMERUN_MARKETS',{'count':len(markets) if isinstance(markets,list) else None,'fields':list(markets[0]) if isinstance(markets,list) and markets else []})
+          def tokenpair(m):
+              try:
+                  v=array(m.get('clob_token_ids') or m.get('clobTokenIds') or [])
+                  return v if len(v)==2 else None
+              except Exception: return None
+          def depth_cost(levels,qty):
+              cost=0.; remain=qty
+              for l in sorted(levels,key=lambda x:float(x['price'])):
+                  p,s=float(l['price']),float(l['size'])
+                  if not 0<p<1 or s<=0: continue
+                  f=min(s,remain);cost+=p*f;remain-=f
+                  if remain<=1e-8:return cost
+              return None
+          def inspect(m):
+              pair=tokenpair(m)
+              if not pair:return None
+              try:
+                  t=time.monotonic()
+                  b=[get(local+'/api/markets/'+urllib.parse.quote(str(z),safe='')+'/orderbook',{'depth':20}) for z in pair]
+                  elapsed=time.monotonic()-t
+                  c=[depth_cost(x.get('asks',[]),10) for x in b]
+                  return {'market_id':str(m.get('id','')),'fresh':all(x.get('is_fresh') is True for x in b),'seconds_between_requests':round(elapsed,3),'pair_cost_10_shares':sum(c) if all(x is not None for x in c) else None,'both_sides':all(x.get('bids') and x.get('asks') for x in b) and True or False}
+              except Exception as e:return {'error':str(e)}
+          chosen=[m for m in (markets or []) if isinstance(m,dict) and tokenpair(m)][:12] if isinstance(markets,list) else []
+          with ThreadPoolExecutor(max_workers=4) as ex: books=list(ex.map(inspect,chosen))
+          valid=[x for x in books if x and x.get('pair_cost_10_shares') is not None]
+          emit('BOOK_AUDIT',{'attempted':len(chosen),'valid_depth_pairs':len(valid),'fresh_pairs':sum(x['fresh'] for x in valid),'both_sides':sum(x['both_sides'] for x in valid),'gross_sub_one_pairs':sum(x['pair_cost_10_shares']<10 for x in valid),'median_pair_cost':statistics.median([x['pair_cost_10_shares'] for x in valid]) if valid else None,'note':'Observation only; not atomic or executable fills, no fees assumed'})
+          # Historical probability audit: no order simulation, no inferred resolution from current prices.
+          gamma='https://gamma-api.polymarket.com/markets'
+          cutoff=datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=2)
+          hist=tryget(gamma,{'closed':'true','limit':100,'order':'endDate','ascending':'false','end_date_max':cutoff.isoformat()})
+          emit('HISTORICAL_MARKETS',{'count':len(hist) if isinstance(hist,list) else None})
+          def score(m):
+              try:
+                  if m.get('umaResolutionStatus')!='resolved':return None
+                  outcomes=array(m['outcomes']); prices=list(map(float,array(m['outcomePrices'])))
+                  tokens=array(m['clobTokenIds'])
+                  if len(tokens)!=2 or set(outcomes)!= {'Yes','No'} or sorted(prices)!=[0.,1.]:return None
+                  idx=outcomes.index('Yes'); y=prices[idx]
+                  close=datetime.datetime.fromisoformat(m['endDate'].replace('Z','+00:00'))
+                  if close.tzinfo is None or close>cutoff:return None
+                  if m.get('closedTime'):
+                      ct=datetime.datetime.fromisoformat(m['closedTime'].replace('Z','+00:00'))
+                      if ct.tzinfo is None or ct<close-datetime.timedelta(hours=24):return None
+                  t=int((close-datetime.timedelta(hours=48)).timestamp())
+                  h=get('https://clob.polymarket.com/prices-history',{'market':tokens[idx],'startTs':t-3600*6,'endTs':t,'fidelity':60}).get('history',[])
+                  h=[x for x in h if t-3600*6<=int(x['t'])<=t and 0<=float(x['p'])<=1]
+                  if not h:return None
+                  p=float(max(h,key=lambda x:int(x['t']))['p'])
+                  return {'market_id':str(m.get('id')),'end':close.isoformat(),'p':p,'y':y,'brier':(p-y)**2,'correct':(p>=.5)==bool(y)}
+              except Exception as e:return {'error':str(e)}
+          rows=[m for m in (hist or []) if isinstance(m,dict)][:60] if isinstance(hist,list) else []
+          with ThreadPoolExecutor(max_workers=4) as ex: hist_results=list(ex.map(score,rows))
+          usable=[x for x in hist_results if x and 'brier'in x]
+          emit('HISTORICAL_FORECAST_AUDIT',{'attempted':len(rows),'usable':len(usable),'errors':sum(bool(x and 'error'in x) for x in hist_results),'brier':statistics.mean([x['brier'] for x in usable]) if usable else None,'accuracy':statistics.mean([x['correct'] for x in usable]) if usable else None,'note':'Historical last-trade probability at least 48 hours before scheduled end; no proof of executable returns.'})
+          Path('audit/results.json').write_text(json.dumps({'books':books,'history':hist_results},indent=2))
+          if not valid: raise SystemExit('No usable live order books; audit not passed')
+          PY
+          test ${PIPESTATUS[0]} -eq 0
+      - name: Save audit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: homerun-market-audit
+          path: audit/
+          if-no-files-found: warn
+      - name: Shut down temporary research stack
         if: always()
         working-directory: upstream
         shell: bash
