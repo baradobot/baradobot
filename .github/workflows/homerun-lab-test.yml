@@ -1,4 +1,4 @@
-name: Homerun Lab bounded catalog shadow trial
+name: Homerun Lab risk-calibrated shadow validation
 on:
   push:
     branches: [homerun-lab-test]
@@ -8,7 +8,7 @@ permissions:
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Fetch and start upstream read-only research stack
         shell: bash
@@ -67,9 +67,12 @@ jobs:
           aid=account['account_id']
           assert aid and not str(aid).startswith('live:')
           emit('ACCOUNT',account)
+          risk={'max_trade_notional_usd':20.0,'max_position_notional_usd':20.0,'max_gross_exposure_usd':100.0,'max_daily_loss_usd':20.0,'max_daily_spend_usd':200.0,'max_open_positions':5,'max_open_orders':5,'max_orders_per_cycle':2,'allow_averaging':False,'halt_on_consecutive_losses':True,'max_consecutive_losses':3}
+          global_settings=req('/trader-orchestrator/settings',{'global_risk':{'max_gross_exposure_usd':200,'max_daily_loss_usd':30,'max_orders_per_cycle':5}},'PUT')
+          emit('RISK_SETTINGS',global_settings.get('config',{}).get('global_risk'))
           created=[]; rejected=[]
           for s in items:
-              cfg={'name':'Lab '+s['name'],'mode':'shadow','source_configs':[{'source_key':s['source_key'],'strategy_key':s['slug'],'strategy_version':s['version']}],'interval_seconds':15,'is_enabled':True,'is_paused':False}
+              cfg={'name':'Lab '+s['name'],'mode':'shadow','source_configs':[{'source_key':s['source_key'],'strategy_key':s['slug'],'strategy_version':s['version']}],'interval_seconds':15,'risk_limits':risk,'is_enabled':True,'is_paused':False}
               out=safe('/traders',cfg)
               if isinstance(out,dict) and out.get('id') and out.get('mode')=='shadow':
                   created.append({'id':out['id'],'slug':s['slug'],'source':s['source_key']})
@@ -105,7 +108,7 @@ jobs:
           captures=[]
           start_time=time.monotonic()
           try:
-              for i in range(21):
+              for i in range(41):
                   if i:time.sleep(30)
                   decisions=safe('/traders/decisions/all?limit=5000')
                   orders=safe('/traders/orders/summary?mode=shadow')
@@ -115,6 +118,8 @@ jobs:
                   perf=safe('/simulation/accounts/'+str(aid)+'/performance')
                   accts=safe('/simulation/accounts')
                   d=(decisions or {}).get('decisions',[]) if isinstance(decisions,dict) else []
+                  reasons=collections.Counter(str(x.get('reason') or x.get('decision_reason') or x.get('decision') or 'unknown')[:250] for x in d)
+                  emit('DECISION_REASONS',{'top':reasons.most_common(12),'example':d[0] if d else None})
                   counts=collections.Counter(str(x.get('trader_id','unknown')) for x in d)
                   rec={'elapsed_seconds':round(time.monotonic()-start_time),'decision_count':len(d),'traders_with_decisions':len([k for k in counts if k!='unknown']),'counts_by_trader':dict(counts),'orders':orders,'pnl':pnl,'performance':perf,'accounts':accts,'scanner':scanner,'orchestrator':status}
                   captures.append(rec)
