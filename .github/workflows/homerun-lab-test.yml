@@ -1,4 +1,4 @@
-name: Homerun Lab risk-calibrated shadow validation
+name: Homerun historical flash-reversion validation
 on:
   push:
     branches: [homerun-lab-test]
@@ -6,145 +6,149 @@ on:
 permissions:
   contents: read
 jobs:
-  audit:
+  historical:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 18
     steps:
-      - name: Fetch and start upstream read-only research stack
-        shell: bash
-        run: |
-          set -euo pipefail
-          git clone --no-checkout https://github.com/braedonsaunders/homerun.git upstream
-          cd upstream
-          git checkout --detach 6cb8ea5614e7a1b6f4c692a5b17436e888904092
-          python3 - <<'PY'
-          import secrets
-          from pathlib import Path
-          Path('.env').write_text('APP_SECRETS_KEY='+secrets.token_urlsafe(48)+'\nPOSTGRES_PASSWORD='+secrets.token_hex(24)+'\n')
-          PY
-          docker compose config --quiet
-          docker compose pull postgres redis migrate backend frontend
-          docker compose up -d postgres redis migrate backend frontend
-          for i in {1..60}; do
-            if curl -fsS --max-time 3 http://127.0.0.1:8000/health/live >/dev/null && curl -fsS --max-time 3 http://127.0.0.1:3000/ >/dev/null; then
-              echo 'BACKEND_AND_FRONTEND_HEALTHY'
-              exit 0
-            fi
-            sleep 3
-          done
-          exit 1
-      - name: Start official detection and shadow runtime
-        working-directory: upstream
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker compose run -d --no-deps --name homerun-detection-lab -e HOMERUN_PROCESS_ROLE=worker -e HOMERUN_WORKER_PLANE=detection backend python -c 'import runpy,sys; from services.providers.market_data_provider import PolymarketKalshiProvider, polymarket_client; async_code="async def bounded_markets(self, active=True):\n    return await polymarket_client.get_markets(active=active, limit=100, offset=0)\nasync def bounded_events(self, closed=False):\n    return await polymarket_client.get_events(closed=closed, limit=25, offset=0)"; exec(async_code,globals()); PolymarketKalshiProvider.get_all_markets=bounded_markets; PolymarketKalshiProvider.get_all_events=bounded_events; sys.argv=["workers.host","detection"]; runpy.run_module("workers.host",run_name="__main__")'
-          docker compose up -d worker-trading worker-news worker-discovery
-      - name: Configure shadow-only traders and record actual results
+      - name: Replay public historical market prices without orders or credentials
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p audit
           python3 -u - <<'PY' | tee audit/results.log
-          import json, time, urllib.request, urllib.error, collections
+          import json, datetime as dt, urllib.request, urllib.parse, time, collections, statistics, math, bisect
+          from concurrent.futures import ThreadPoolExecutor
           from pathlib import Path
-          base='http://127.0.0.1:8000/api'
-          def emit(label,value):
-              print(label,json.dumps(value,default=str),flush=True)
-          def req(path,data=None,method=None,timeout=25):
-              r=urllib.request.Request(base+path,data=None if data is None else json.dumps(data).encode(),headers={'Content-Type':'application/json'},method=method)
-              with urllib.request.urlopen(r,timeout=timeout) as f:return json.load(f)
-          def safe(path,data=None,method=None):
-              try:return req(path,data,method)
-              except urllib.error.HTTPError as e:
-                  emit('API_ERROR',{'path':path,'status':e.code,'body':e.read().decode()[:900]})
-              except Exception as e:emit('API_ERROR',{'path':path,'error':str(e)})
-              return None
-          catalog=req('/strategy-manager')
-          items=catalog['items']
-          emit('CATALOG',{'total':len(items),'strategies':[{'slug':s['slug'],'source':s['source_key'],'enabled':s['enabled']} for s in items]})
-          account=req('/simulation/accounts',{'name':'Homerun Lab Shadow','initial_capital':1000,'max_position_pct':2,'max_positions':20})
-          aid=account['account_id']
-          assert aid and not str(aid).startswith('live:')
-          emit('ACCOUNT',account)
-          risk={'max_trade_notional_usd':20.0,'max_position_notional_usd':20.0,'max_gross_exposure_usd':100.0,'max_daily_loss_usd':20.0,'max_daily_spend_usd':200.0,'max_open_positions':5,'max_open_orders':5,'max_orders_per_cycle':2,'allow_averaging':False,'halt_on_consecutive_losses':True,'max_consecutive_losses':3}
-          global_settings=req('/trader-orchestrator/settings',{'global_risk':{'max_gross_exposure_usd':200,'max_daily_loss_usd':30,'max_orders_per_cycle':5}},'PUT')
-          emit('RISK_SETTINGS',global_settings.get('config',{}).get('global_risk'))
-          created=[]; rejected=[]
-          for s in items:
-              cfg={'name':'Lab '+s['name'],'mode':'shadow','source_configs':[{'source_key':s['source_key'],'strategy_key':s['slug'],'strategy_version':s['version']}],'interval_seconds':15,'risk_limits':risk,'is_enabled':True,'is_paused':False}
-              out=safe('/traders',cfg)
-              if isinstance(out,dict) and out.get('id') and out.get('mode')=='shadow':
-                  created.append({'id':out['id'],'slug':s['slug'],'source':s['source_key']})
-              else:
-                  rejected.append(s['slug'])
-          emit('CREATED',{'count':len(created),'traders':created,'rejected':rejected})
-          Path('audit/traders.json').write_text(json.dumps({'created':created,'rejected':rejected},indent=2))
-          if not created:raise RuntimeError('No verified shadow traders')
-          safe('/scanner/start',{})
-          safe('/scan',{})
-          # Gate the trial on the native scanner, not merely a connected socket.
-          warmup=[]
-          for i in range(40):
-              scanner=safe('/scanner/status') or {}
-              tier=scanner.get('tiered_scanning') or {}
-              ws=scanner.get('ws_feeds') or {}
-              poly=ws.get('polymarket') or {}
-              stats=poly.get('stats') or {}
-              sample={'poll':i,'cached_markets':tier.get('cached_markets',0),'last_fast_scan':tier.get('last_fast_scan'),'fast_last_completed_at':tier.get('fast_last_completed_at'),'fast_scan_cycle':tier.get('fast_scan_cycle',0),'messages_received':stats.get('messages_received',0),'activity':scanner.get('current_activity'),'opportunities':scanner.get('opportunities_count')}
-              warmup.append(sample)
-              emit('WARMUP',sample)
-              Path('audit/warmup.json').write_text(json.dumps(warmup,indent=2))
-              if (sample['cached_markets'] or 0)>0 and (sample['last_fast_scan'] or sample['fast_last_completed_at']) and (sample['messages_received'] or 0)>0:
-                  break
-              time.sleep(15)
+          UTC=dt.timezone.utc
+          now=dt.datetime.now(UTC)
+          def emit(k,v): print(k,json.dumps(v,default=str),flush=True)
+          def get(url,params):
+              req=urllib.request.Request(url+'?'+urllib.parse.urlencode(params),headers={'User-Agent':'HomerunResearch/1.0','Accept':'application/json'})
+              for i in range(2):
+                  try:
+                      with urllib.request.urlopen(req,timeout=12) as res:return json.load(res)
+                  except Exception:
+                      if i:raise
+                      time.sleep(1)
+          def parse(x):
+              v=dt.datetime.fromisoformat(str(x).replace('Z','+00:00'))
+              if v.tzinfo is None:raise ValueError('missing timezone')
+              return v
+          def arr(x):return json.loads(x) if isinstance(x,str) else x
+          gamma='https://gamma-api.polymarket.com/markets'
+          clob='https://clob.polymarket.com/prices-history'
+          # Prespecified sampling windows and parameter grids. Do not select on future PnL.
+          periods=[(now-dt.timedelta(days=d+4),now-dt.timedelta(days=d)) for d in (4,11,18,25,32,39,46,53)]
+          chosen={}; meta=[]
+          for lo,hi in periods:
+              try:
+                  rows=get(gamma,{'closed':'true','limit':100,'order':'endDate','ascending':'false','end_date_min':lo.isoformat(),'end_date_max':hi.isoformat()})
+                  count=0; events=set()
+                  for m in sorted(rows,key=lambda x:str(x.get('id',''))):
+                      try:
+                          end=parse(m['endDate']); tokens=arr(m.get('clobTokenIds') or '[]'); outs=arr(m.get('outcomes') or '[]')
+                          if not lo<=end<=hi or len(tokens)!=2 or len(outs)!=2:continue
+                          close=m.get('closedTime')
+                          if close and parse(close)<end-dt.timedelta(hours=2):continue
+                          ev=(m.get('events') or [{}])[0]
+                          event=str(ev.get('id') or ev.get('slug') or m.get('id'))
+                          if event in events or event in chosen:continue
+                          idx=outs.index('Yes') if 'Yes' in outs else 0
+                          chosen[event]={'id':str(m['id']),'event':event,'end':int(end.timestamp()),'token':str(tokens[idx])}
+                          events.add(event);count+=1
+                          if count>=25:break
+                      except Exception:continue
+                  meta.append({'from':lo.isoformat(),'to':hi.isoformat(),'response_count':len(rows),'selected':count})
+              except Exception as e:meta.append({'from':lo.isoformat(),'error':str(e)})
+          emit('DATASET_SELECTION',{'windows':meta,'markets':len(chosen)})
+          def fetch(m):
+              try:
+                  end=m['end']-3600
+                  start=end-48*3600
+                  v=get(clob,{'market':m['token'],'startTs':start,'endTs':end,'fidelity':1})
+                  raw=v.get('history',[])
+                  pts=sorted({int(x['t']):float(x['p']) for x in raw if start<=int(x['t'])<=end and 0<float(x['p'])<1}.items())
+                  return {**m,'points':pts}
+              except Exception as e:return {**m,'error':str(e),'points':[]}
+          with ThreadPoolExecutor(max_workers=6) as pool: data=list(pool.map(fetch,chosen.values()))
+          usable=[m for m in data if len(m['points'])>=120 and m['points'][-1][0]-m['points'][0][0]>=6*3600]
+          usable.sort(key=lambda m:m['end'])
+          split=int((now-dt.timedelta(days=28)).timestamp())
+          train=[m for m in usable if m['end']<split]
+          test=[m for m in usable if m['end']>=split]
+          emit('COVERAGE',{'downloaded':len(data),'usable':len(usable),'train':len(train),'test':len(test),'points':sum(len(m['points']) for m in usable),'errors':sum('error'in m for m in data),'sample_errors':[m['error'] for m in data if 'error'in m][:5]})
+          Path('audit/data.json').write_text(json.dumps(data))
+          # Approximation of Homerun flash-reversion detection, not a native L2 replay.
+          # Prices are marks; adverse cost per share on each side and a 1% notional fee
+          # per side are hypothetical stress assumptions, not actual venue fees.
+          def replay(markets, drop_threshold, hold_minutes, cost):
+              trades=[]; by_market=collections.defaultdict(float)
+              for m in markets:
+                  pts=m['points']; ts=[x[0] for x in pts]; i=1
+                  while i<len(pts)-2:
+                      t,p=pts[i]; j=bisect.bisect_right(ts,t-240)-1
+                      if j<0 or t-ts[j]>360 or not .1<=p<=.82:
+                          i+=1;continue
+                      drop=pts[j][1]-p
+                      if drop<drop_threshold:
+                          i+=1;continue
+                      target=min(.99,p+max(.015,drop*.45),pts[j][1]-.001)
+                      # Next observed mark only: cannot buy at the mark that triggered detection.
+                      e=i+1; et,ep=pts[e]
+                      entry=ep+cost
+                      # Reject if the rebound already occurred or estimated round-trip target is unprofitable.
+                      if et-t>180 or entry>=.99 or (target-cost)*.99<=entry*1.01:
+                          i+=1;continue
+                      stop=entry*.92
+                      deadline=et+hold_minutes*60
+                      k=e+1
+                      while k<len(pts):
+                          xt,xp=pts[k]
+                          if xp-cost>=target or xp-cost<=stop or xt>=deadline:break
+                          k+=1
+                      if k>=len(pts):break
+                      xt,xp=pts[k]
+                      if xt-deadline>300 or xt-pts[k-1][0]>300:
+                          i=k+1;continue
+                      exitp=max(0.,xp-cost)
+                      r=(exitp*.99)/(entry*1.01)-1
+                      pnl=20*r
+                      trades.append({'id':m['id'],'event':m['event'],'entry_time':et,'exit_time':xt,'pnl':pnl,'return':r})
+                      by_market[m['event']]+=pnl
+                      i=k+1
+              return trades,by_market
+          def summary(trades,bym):
+              n=len(trades)
+              vals=list(bym.values())
+              return {'trades':n,'events':len(bym),'net_pnl_usd_sum':round(sum(x['pnl'] for x in trades),4),'return_on_committed_trade_notional_pct':round(100*sum(x['pnl'] for x in trades)/(20*n),4) if n else None,'win_rate_pct':round(100*sum(x['pnl']>0 for x in trades)/n,2) if n else None,'median_event_pnl':statistics.median(vals) if vals else None,'positive_events':sum(x>0 for x in vals)}
+          grid=[(.08,30),(.08,120),(.10,30),(.10,120),(.12,30),(.12,120)]
+          candidates=[]
+          for d,h in grid:
+              tr,by=replay(train,d,h,.02)
+              candidates.append({'drop':d,'hold_minutes':h,**summary(tr,by)})
+          emit('TRAIN_RESULTS',candidates)
+          eligible=[c for c in candidates if c['trades']>=30 and c['events']>=10]
+          # Model selection on training only. Holdout is evaluated once for this fixed selection.
+          selected=max(eligible,key=lambda c:c['return_on_committed_trade_notional_pct']) if eligible else None
+          emit('SELECTED',selected)
+          results=[]
+          if selected:
+              for cost in (.01,.02,.03):
+                  tr,by=replay(test,selected['drop'],selected['hold_minutes'],cost)
+                  results.append({'cost_each_side_per_share':cost,**summary(tr,by)})
+                  Path('audit/holdout-'+str(cost)+'.json').write_text(json.dumps(tr))
           else:
-              raise RuntimeError('Scanner not ready: no valid observation interval; see warmup logs')
-          emit('SCANNER_READY',sample)
-          start=req('/trader-orchestrator/start',{'mode':'shadow','selected_account_id':aid,'requested_by':'research-lab'})
-          control=start.get('control') or {}
-          emit('SHADOW_START',start)
-          assert control.get('mode')=='shadow'
-          captures=[]
-          start_time=time.monotonic()
-          try:
-              for i in range(41):
-                  if i:time.sleep(30)
-                  decisions=safe('/traders/decisions/all?limit=5000')
-                  orders=safe('/traders/orders/summary?mode=shadow')
-                  pnl=safe('/traders/orders/pnl-breakdown?group_by=strategy_version')
-                  status=safe('/trader-orchestrator/status')
-                  scanner=safe('/scanner/status')
-                  perf=safe('/simulation/accounts/'+str(aid)+'/performance')
-                  accts=safe('/simulation/accounts')
-                  d=(decisions or {}).get('decisions',[]) if isinstance(decisions,dict) else []
-                  reasons=collections.Counter(str(x.get('reason') or x.get('decision_reason') or x.get('decision') or 'unknown')[:250] for x in d)
-                  emit('DECISION_REASONS',{'top':reasons.most_common(12),'example':d[0] if d else None})
-                  counts=collections.Counter(str(x.get('trader_id','unknown')) for x in d)
-                  rec={'elapsed_seconds':round(time.monotonic()-start_time),'decision_count':len(d),'traders_with_decisions':len([k for k in counts if k!='unknown']),'counts_by_trader':dict(counts),'orders':orders,'pnl':pnl,'performance':perf,'accounts':accts,'scanner':scanner,'orchestrator':status}
-                  captures.append(rec)
-                  emit('SHADOW_SAMPLE',{'elapsed_seconds':rec['elapsed_seconds'],'decision_count':len(d),'traders_with_decisions':rec['traders_with_decisions'],'orders':orders,'pnl':pnl,'accounts':accts})
-                  Path('audit/captures.json').write_text(json.dumps(captures,default=str,indent=2))
-                  Path('audit/decisions.json').write_text(json.dumps(d,default=str,indent=2))
-          finally:
-              safe('/trader-orchestrator/stop',{})
-              safe('/scanner/pause',{})
-          emit('FINAL',{'configured':len(created),'rejected':rejected,'last':captures[-1] if captures else None,'note':'Shared virtual capital; short forward observation, not an independent per-strategy backtest or profitability proof.'})
+              tr,by=replay(test,.08,120,.02)
+              results.append({'cost_each_side_per_share':.02,'fixed_original_like_parameters':True,**summary(tr,by)})
+          evidence={'training':candidates,'selected':selected,'holdout':results,'sample':{'train':len(train),'test':len(test)},'limits':'Historical marks only; no order-book or fill evidence; returns on aggregate trade notional, not account ROI; no real orders.'}
+          emit('FINAL_HISTORICAL',evidence)
+          Path('audit/summary.json').write_text(json.dumps(evidence,indent=2))
+          if not train or not test:raise RuntimeError('No valid chronological dataset; do not infer profitability')
           PY
-      - name: Save audit evidence
+      - name: Save reproducible research results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: homerun-shadow-evidence
+          name: homerun-historical-evidence
           path: audit/
           if-no-files-found: warn
-      - name: Inspect worker status and shut down
-        if: always()
-        working-directory: upstream
-        shell: bash
-        run: |
-          docker compose ps -a || true
-          docker logs --tail 150 homerun-detection-lab 2>&1 || true
-          docker compose logs --tail 40 worker-trading worker-news worker-discovery || true
-          docker rm -f homerun-detection-lab || true
-          docker compose down -v || true
