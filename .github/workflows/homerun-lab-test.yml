@@ -1,4 +1,4 @@
-name: Homerun Lab shadow strategy run
+name: Homerun Lab bounded catalog shadow trial
 on:
   push:
     branches: [homerun-lab-test]
@@ -8,7 +8,7 @@ permissions:
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 35
     steps:
       - name: Fetch and start upstream read-only research stack
         shell: bash
@@ -38,7 +38,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker compose run -d --no-deps --name homerun-detection-lab -e HOMERUN_PROCESS_ROLE=worker -e HOMERUN_WORKER_PLANE=detection backend python -m workers.host detection
+          docker compose run -d --no-deps --name homerun-detection-lab -e HOMERUN_PROCESS_ROLE=worker -e HOMERUN_WORKER_PLANE=detection backend python -c 'import runpy,sys; from services.providers.market_data_provider import PolymarketKalshiProvider, polymarket_client; async_code="async def bounded_markets(self, active=True):\n    return await polymarket_client.get_markets(active=active, limit=100, offset=0)\nasync def bounded_events(self, closed=False):\n    return await polymarket_client.get_events(closed=closed, limit=25, offset=0)"; exec(async_code,globals()); PolymarketKalshiProvider.get_all_markets=bounded_markets; PolymarketKalshiProvider.get_all_events=bounded_events; sys.argv=["workers.host","detection"]; runpy.run_module("workers.host",run_name="__main__")'
           docker compose up -d worker-trading worker-news worker-discovery
       - name: Configure shadow-only traders and record actual results
         shell: bash
@@ -80,6 +80,24 @@ jobs:
           if not created:raise RuntimeError('No verified shadow traders')
           safe('/scanner/start',{})
           safe('/scan',{})
+          # Gate the trial on the native scanner, not merely a connected socket.
+          warmup=[]
+          for i in range(40):
+              scanner=safe('/scanner/status') or {}
+              tier=scanner.get('tiered_scanning') or {}
+              ws=scanner.get('ws_feeds') or {}
+              poly=ws.get('polymarket') or {}
+              stats=poly.get('stats') or {}
+              sample={'poll':i,'cached_markets':tier.get('cached_markets',0),'last_fast_scan':tier.get('last_fast_scan'),'fast_last_completed_at':tier.get('fast_last_completed_at'),'fast_scan_cycle':tier.get('fast_scan_cycle',0),'messages_received':stats.get('messages_received',0),'activity':scanner.get('current_activity'),'opportunities':scanner.get('opportunities_count')}
+              warmup.append(sample)
+              emit('WARMUP',sample)
+              Path('audit/warmup.json').write_text(json.dumps(warmup,indent=2))
+              if (sample['cached_markets'] or 0)>0 and (sample['last_fast_scan'] or sample['fast_last_completed_at']) and (sample['messages_received'] or 0)>0:
+                  break
+              time.sleep(15)
+          else:
+              raise RuntimeError('Scanner not ready: no valid observation interval; see warmup logs')
+          emit('SCANNER_READY',sample)
           start=req('/trader-orchestrator/start',{'mode':'shadow','selected_account_id':aid,'requested_by':'research-lab'})
           control=start.get('control') or {}
           emit('SHADOW_START',start)
@@ -87,7 +105,7 @@ jobs:
           captures=[]
           start_time=time.monotonic()
           try:
-              for i in range(7):
+              for i in range(21):
                   if i:time.sleep(30)
                   decisions=safe('/traders/decisions/all?limit=5000')
                   orders=safe('/traders/orders/summary?mode=shadow')
@@ -121,7 +139,7 @@ jobs:
         shell: bash
         run: |
           docker compose ps -a || true
-          docker logs --tail 60 homerun-detection-lab 2>&1 || true
+          docker logs --tail 150 homerun-detection-lab 2>&1 || true
           docker compose logs --tail 40 worker-trading worker-news worker-discovery || true
           docker rm -f homerun-detection-lab || true
           docker compose down -v || true
