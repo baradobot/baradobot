@@ -1,0 +1,49 @@
+name: Homerun Lab smoke test
+on:
+  push:
+    branches: [homerun-lab-test]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch pinned upstream and validate configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --no-checkout https://github.com/braedonsaunders/homerun.git upstream
+          cd upstream
+          git checkout --detach 6cb8ea5614e7a1b6f4c692a5b17436e888904092
+          git rev-parse HEAD
+          python3 - <<'PY'
+          import secrets
+          from pathlib import Path
+          Path('.env').write_text('APP_SECRETS_KEY='+secrets.token_urlsafe(48)+'\nPOSTGRES_PASSWORD='+secrets.token_hex(24)+'\n')
+          PY
+          docker compose version
+          docker compose config --quiet
+      - name: Verify container startup without trading workers or credentials
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose pull postgres redis migrate backend frontend
+          docker compose up -d postgres redis migrate backend frontend
+          for i in {1..60}; do
+            if curl -fsS --max-time 3 http://127.0.0.1:8000/health/live && curl -fsS --max-time 3 http://127.0.0.1:3000/ >/dev/null; then
+              echo 'BACKEND_AND_FRONTEND_HEALTHY'
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+      - name: Inspect status and shut down
+        if: always()
+        working-directory: upstream
+        shell: bash
+        run: |
+          docker compose ps -a || true
+          docker compose down -v || true
